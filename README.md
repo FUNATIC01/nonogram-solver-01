@@ -6,7 +6,7 @@ A solver for nonogram puzzles. It reads ten puzzles, searches for a grid that sa
 
 The solver combines exact line solving with depth-first search. For each line, a dynamic program counts every placement of the clue blocks that fits the cells known so far. A cell is filled when it is filled in every placement, empty when it is empty in every placement, and undecided otherwise. A queue propagates these forced cells across rows and columns until nothing changes.
 
-Line solving alone cannot finish these puzzles, so the solver branches. It picks the line with the fewest undecided cells, takes its most skewed undecided cell, and tries the majority value first. A lookahead step at the root tries both values for cells in the most constrained line and forces the value that survives. Work is budgeted by a deterministic counter, so two runs on the same input produce identical output. The solver never reads the clock to decide anything.
+Line solving alone cannot finish these puzzles, so the solver branches. It picks the line with the fewest undecided cells, takes its most skewed undecided cell, and tries the majority value first. A lookahead step at the root tries both values for cells in the most constrained line and forces the value that survives. If the search still fails, the solver restarts it once with a different deterministic tie-break order, chosen by a fixed seed. The first attempt keeps the full search budget, so no puzzle the plain search solves is lost. Work is budgeted by a deterministic counter, so two runs on the same input produce identical output. The solver never reads the clock to decide anything.
 
 ## Running it
 
@@ -26,7 +26,7 @@ Output format: one line per row, `#` for a filled cell and `.` for an empty cell
 
 Measured on the practice set of ten puzzles (sizes 22x17 to 65x69) and on ten generated sets of the same shape.
 
-- Practice set: 5 of 10 puzzles solved, 16.9 seconds for the whole set.
-- Generated sets: 47 of 100 puzzles solved, 16.5 to 18.7 seconds per set.
+- Practice set: 5 of 10 puzzles solved, 25 seconds for the whole set.
+- Generated sets: 48 of 100 puzzles solved, 24.5 to 27.8 seconds per set.
 - Line solving alone solves 0 of 10 on the practice set.
 - Two runs on the same input produce byte-identical output.

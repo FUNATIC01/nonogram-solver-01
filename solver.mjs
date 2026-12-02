@@ -33,6 +33,18 @@ function capMul(a, b) {
   return p >= CAP ? CAP : p;
 }
 
+// Deterministic PRNG (mulberry32) for item-6 seeded restarts. Fixed seeds
+// only; never seeded from the clock, so runs stay byte-identical.
+function mulberry32(a) {
+  return function () {
+    a |= 0;
+    a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 // ---------------------------------------------------------------------------
 // Line analysis (optimized). Computes the four capped-count DP tables
 // (Int32Array, counts capped at CAP) and the BOOLEAN per-cell possibilities:
@@ -345,26 +357,45 @@ function countUnknown(grid) {
 // sc.fcnt / sc.ecnt). Returns { isRow, li, total, r, c, value },
 // { budgetOut: true }, or null when solved.
 function pickBranch(grid, W, H, rowClues, colClues, sc, counter) {
-  let bestLine = -1;
+  // Collect every line tied at the fewest unknown cells. v1 picked the
+  // first (rows first, lowest index); item 6 lets a seeded attempt pick
+  // among the tied lines instead. With no rng (attempt 0 / v1 mode),
+  // tiedLines[0] is exactly v1's choice.
   let bestUnk = Infinity;
+  const tiedLines = [];
   for (let r = 0; r < H; r++) {
     const base = r * W;
     let unk = 0;
     for (let x = 0; x < W; x++) if (grid[base + x] === UNKNOWN) unk++;
-    if (unk > 0 && unk < bestUnk) {
-      bestUnk = unk;
-      bestLine = r;
+    if (unk > 0) {
+      if (unk < bestUnk) {
+        bestUnk = unk;
+        tiedLines.length = 0;
+        tiedLines.push(r);
+      } else if (unk === bestUnk) {
+        tiedLines.push(r);
+      }
     }
   }
   for (let c = 0; c < W; c++) {
     let unk = 0;
     for (let y = 0; y < H; y++) if (grid[y * W + c] === UNKNOWN) unk++;
-    if (unk > 0 && unk < bestUnk) {
-      bestUnk = unk;
-      bestLine = H + c;
+    if (unk > 0) {
+      if (unk < bestUnk) {
+        bestUnk = unk;
+        tiedLines.length = 0;
+        tiedLines.push(H + c);
+      } else if (unk === bestUnk) {
+        tiedLines.push(H + c);
+      }
     }
   }
-  if (bestLine < 0) return null;
+  if (tiedLines.length === 0) return null;
+  const ctx = counter.ctx;
+  let bestLine = tiedLines[0];
+  if (ctx && ctx.rng && tiedLines.length > 1) {
+    bestLine = tiedLines[Math.floor(ctx.rng() * tiedLines.length)];
+  }
   counter.lineSolves++;
   if (counter.lineSolves > counter.maxLineSolves) return { budgetOut: true };
   const isRow = bestLine < H;
@@ -377,20 +408,53 @@ function pickBranch(grid, W, H, rowClues, colClues, sc, counter) {
   let bestPos = -1;
   let bestSkew = -1;
   let bestVal = FILLED;
-  for (let p = 0; p < len; p++) {
-    if (sc.line[p] !== UNKNOWN) continue;
-    const f = sc.fcnt[p];
-    const e = sc.ecnt[p];
-    const tot = f + e;
-    if (tot === 0) continue;
-    const skew = Math.abs(f - e) / tot;
-    if (skew > bestSkew) {
-      bestSkew = skew;
-      bestPos = p;
+  if (ctx && ctx.top3 && ctx.rng) {
+    // Stronger variation: pick by seed among the 3 most-skewed cells.
+    const cands = [];
+    for (let p = 0; p < len; p++) {
+      if (sc.line[p] !== UNKNOWN) continue;
+      const f = sc.fcnt[p];
+      const e = sc.ecnt[p];
+      const tot = f + e;
+      if (tot === 0) continue;
+      cands.push({ p, skew: Math.abs(f - e) / tot, val: f >= e ? FILLED : EMPTY });
+    }
+    if (cands.length === 0) return null;
+    cands.sort((a, b) => b.skew - a.skew || a.p - b.p);
+    const pick = cands[Math.floor(ctx.rng() * Math.min(3, cands.length))];
+    bestPos = pick.p;
+    bestSkew = pick.skew;
+    bestVal = pick.val;
+  } else {
+    // v1 cell choice, plus the seeded exact-tie pick: cells whose skew
+    // equals the max (exact float equality on integer-count ratios, common
+    // at skew 1.0). With no rng this is exactly v1.
+    const tiedCells = [];
+    for (let p = 0; p < len; p++) {
+      if (sc.line[p] !== UNKNOWN) continue;
+      const f = sc.fcnt[p];
+      const e = sc.ecnt[p];
+      const tot = f + e;
+      if (tot === 0) continue;
+      const skew = Math.abs(f - e) / tot;
+      if (skew > bestSkew) {
+        bestSkew = skew;
+        bestPos = p;
+        bestVal = f >= e ? FILLED : EMPTY;
+        tiedCells.length = 0;
+        tiedCells.push(p);
+      } else if (skew === bestSkew) {
+        tiedCells.push(p);
+      }
+    }
+    if (bestPos < 0) return null;
+    if (ctx && ctx.rng && tiedCells.length > 1) {
+      bestPos = tiedCells[Math.floor(ctx.rng() * tiedCells.length)];
+      const f = sc.fcnt[bestPos];
+      const e = sc.ecnt[bestPos];
       bestVal = f >= e ? FILLED : EMPTY;
     }
   }
-  if (bestPos < 0) return null;
   const r = isRow ? li : bestPos;
   const c = isRow ? bestPos : li;
   return { isRow, li, total: sc.total, r, c, value: bestVal };
@@ -593,10 +657,12 @@ function dfs(grid, W, H, rowClues, colClues, sc, counter, dirtyInit, depth) {
     return 0;
   }
   // Too many placements to enumerate: fall back to single-cell branching on
-  // the same line's most skewed unknown cell.
+  // the same line's most skewed unknown cell. Item 6: a seeded attempt may
+  // try the minority value first (counter.ctx.flip).
   const idx = br.r * W + br.c;
   const other = br.value === FILLED ? EMPTY : FILLED;
-  for (const v of [br.value, other]) {
+  const order = (counter.ctx && counter.ctx.flip) ? [other, br.value] : [br.value, other];
+  for (const v of order) {
     const child = grid.slice();
     child[idx] = v;
     const r = dfs(child, W, H, rowClues, colClues, sc, counter, [br.r, H + br.c], depth + 1);
@@ -609,15 +675,52 @@ function dfs(grid, W, H, rowClues, colClues, sc, counter, dirtyInit, depth) {
   return 0;
 }
 
-// Solve one puzzle. Returns { solved, lineSolves, nodes }.
-function solvePuzzle(W, H, rowClues, colClues, maxLineSolves) {
+// Solve one puzzle. Item 6: seeded restarts.
+// attempts: [{ share, seed, flip, top3 }]; shares sum to 1 (same total
+// budget as v1, split across attempts). seed 0 = v1 behavior exactly (no
+// rng, first tie, majority first). Each attempt runs DFS from scratch on a
+// fresh grid with its share of the budget; the first attempt that solves
+// wins. Returns { solved, grid, lineSolves, nodes, attemptsUsed } with
+// lineSolves/nodes summed across attempts (comparable with v1's stats).
+function solvePuzzle(W, H, rowClues, colClues, maxLineSolves, attempts) {
   const sc = makeScratch(Math.max(W, H), 64);
-  const grid = new Uint8Array(W * H); // all UNKNOWN
-  const counter = { lineSolves: 0, maxLineSolves, nodes: 0 };
   const all = [];
   for (let i = 0; i < H + W; i++) all.push(i);
-  const r = dfs(grid, W, H, rowClues, colClues, sc, counter, all, 0);
-  return { solved: r === 1, grid, lineSolves: counter.lineSolves, nodes: counter.nodes };
+  const table = attempts && attempts.length > 0
+    ? attempts
+    : [{ share: 1, seed: 0, flip: false, top3: false }];
+  let totalLineSolves = 0;
+  let totalNodes = 0;
+  let attemptsUsed = 0;
+  for (const a of table) {
+    attemptsUsed++;
+    const grid = new Uint8Array(W * H); // all UNKNOWN
+    const attemptBudget = Math.max(1, Math.floor(maxLineSolves * a.share));
+    const counter = { lineSolves: 0, maxLineSolves: attemptBudget, nodes: 0, ctx: null };
+    if (a.seed !== 0) {
+      counter.ctx = {
+        rng: mulberry32((0x9E3779B9 ^ Math.imul(a.seed, 0x85EBCA6B)) >>> 0),
+        flip: !!a.flip,
+        top3: !!a.top3,
+      };
+    } else if (a.flip || a.top3) {
+      counter.ctx = { rng: null, flip: !!a.flip, top3: !!a.top3 };
+    }
+    const r = dfs(grid, W, H, rowClues, colClues, sc, counter, all, 0);
+    totalLineSolves += counter.lineSolves;
+    totalNodes += counter.nodes;
+    if (r === 1) {
+      return { solved: true, grid, lineSolves: totalLineSolves, nodes: totalNodes, attemptsUsed };
+    }
+    // r === 0 (search exhausted) or r === -1 (budget out): next attempt.
+  }
+  return {
+    solved: false,
+    grid: new Uint8Array(W * H),
+    lineSolves: totalLineSolves,
+    nodes: totalNodes,
+    attemptsUsed,
+  };
 }
 
 
